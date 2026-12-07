@@ -267,9 +267,23 @@ def resolve_subject(configured, request):
     for binding in configured["bindings"]:
         hit = False
         for subject in binding["subjects"]:
-            if subject["name"] == body["user"] or subject["name"] in body["groups"]:
+            kind = subject["kind"]
+            if kind == "User":
+                # A User binds by exact authenticated name; users carry no
+                # namespace in this model.
+                matches = subject["name"] == body["user"]
+            elif kind == "Group":
+                # A Group binding hits only through actual group membership;
+                # a user whose name merely coincides with the group name does
+                # not pass through it.
+                matches = subject["name"] in body["groups"]
+            else:  # ServiceAccount: exact name AND the same namespace
+                matches = (
+                    subject["name"] == body["user"]
+                    and subject["namespace"] == body["namespace"]
+                )
+            if matches:
                 hit = True
-            if hit:
                 break
         if not hit:
             continue
@@ -304,15 +318,28 @@ def authorize_scope(bound, request):
     if bound.get("state") != "bound":
         return bound
     body = _request(request)
+    local_namespace = bound["namespace"]
     matched = []
     for rule in bound["rules"]:
+        # The requested action must be explicitly declared by the rule.
         if body["verb"] not in rule["verbs"]:
             continue
+        # Namespace scope: a rule with no namespaces entry is effective only in
+        # the gateway's own namespace; a rule that lists namespaces requires
+        # the request to land inside one of them.
+        if rule["namespaces"]:
+            if body["namespace"] not in rule["namespaces"]:
+                continue
+        elif body["namespace"] != local_namespace:
+            continue
+        # Resource names: a rule carrying a resourceName list only authorizes
+        # single reads of those names; list/watch require an empty list (the
+        # whole collection). A get still needs the requested name in the list.
         if body["verb"] == "get":
             if rule["resourceNames"] and body["name"] not in rule["resourceNames"]:
                 continue
-        else:
-            pass
+        elif rule["resourceNames"]:
+            continue
         matched.append(rule)
     if not matched:
         return _skip("rbac", "denied")
@@ -329,27 +356,56 @@ def authorize_scope(bound, request):
 
 
 def decrypt_secret(scoped, request):
-    """Refuse stale providers and disabled keys, then decrypt the selection."""
+    """Enforce the provider-chain head and the declared active key.
+
+    A single read runs the full gate: the record's provider must be the chain
+    head (a record written by a later provider is stale and waits for rewrite;
+    the gateway never downgrades to a later plaintext provider), and a
+    non-plaintext provider must be decrypted with the record-declared key that
+    exists and is active — missing and disabled keys both stop the request.
+    Collection verbs only gather metadata here; the mask stage strips material.
+    """
     if scoped.get("state") != "scoped":
         return scoped
     body = _request(request)
-    expected = scoped["providers"][0]
-    chosen = []
+    head_provider = scoped["providers"][0]
+    items = []
     if body["verb"] == "get":
-        for secret in scoped["secrets"]:
-            if secret["name"] == body["name"] and secret["namespace"] == body["namespace"]:
-                chosen.append(secret)
+        chosen = [
+            secret
+            for secret in scoped["secrets"]
+            if secret["name"] == body["name"] and secret["namespace"] == body["namespace"]
+        ]
         if not chosen:
             return _skip("crypto", "missing")
+        secret = chosen[0]
+        if secret["provider"] != head_provider:
+            return _skip("crypto", "stale")
+        if secret["provider"] == "identity":
+            value = "plain:" + secret["name"]
+        else:
+            key = scoped["keys"].get(secret["keyId"])
+            if key is None or key["state"] != "active":
+                return _skip("crypto", "key")
+            digest = hashlib.sha256(
+                (secret["ciphertext"] + key["material"]).encode("ascii")
+            ).hexdigest()[:16]
+            value = "s:" + digest
+        items.append(
+            {
+                "name": secret["name"],
+                "namespace": secret["namespace"],
+                "provider": secret["provider"],
+                "value": value,
+            }
+        )
     else:
+        # list / watch: select the namespace's records. Chain/key gating is a
+        # material-read gate; collection responses never carry values (the
+        # mask stage projects name/namespace/provider only).
         for secret in scoped["secrets"]:
-            if secret["namespace"] == body["namespace"]:
-                chosen.append(secret)
-    items = []
-    for secret in chosen:
-        if secret["provider"] not in scoped["providers"]:
-            return _skip("crypto", "provider")
-        if body["verb"] != "get":
+            if secret["namespace"] != body["namespace"]:
+                continue
             value = ""
             if secret["provider"] == "identity":
                 value = "plain:" + secret["name"]
@@ -368,23 +424,6 @@ def decrypt_secret(scoped, request):
                     "value": value,
                 }
             )
-            continue
-        if secret["provider"] == "identity":
-            value = "plain:" + secret["name"]
-        else:
-            key = scoped["keys"].get(secret["keyId"])
-            if key is None:
-                return _skip("crypto", "key")
-            digest = hashlib.sha256((secret["ciphertext"] + key["material"]).encode("ascii")).hexdigest()[:16]
-            value = "s:" + digest
-        items.append(
-            {
-                "name": secret["name"],
-                "namespace": secret["namespace"],
-                "provider": secret["provider"],
-                "value": value,
-            }
-        )
     state = dict(scoped)
     state.update(
         {
@@ -413,14 +452,19 @@ def _mint(body, offset, fingerprint):
 
 
 def build_page(decrypted, request):
-    """Filter the whole set, then cut one page and mint the next token."""
+    """Filter the whole set by selector first, then cut one page."""
     if decrypted.get("state") != "decrypted":
         return decrypted
     body = _request(request)
-    items = list(decrypted["items"])
     selector = body["fieldSelector"].get("metadata.name")
+    source = list(decrypted["items"])
+    # The field selector filters the ENTIRE collection before the limit cut;
+    # metadata.name matches by exact equality.
+    items = [item for item in source if not selector or item["name"] == selector]
     if body["verb"] == "get":
-        if selector and items and selector != items[0]["name"]:
+        # A single read carrying a name selector whose value does not match
+        # the fetched record is a miss, never a data return.
+        if selector and (not source or source[0]["name"] != selector):
             return _skip("page", "nomatch")
         state = dict(decrypted)
         state.update(
@@ -433,18 +477,20 @@ def build_page(decrypted, request):
             }
         )
         return state
-    offset = 0
     fingerprint = _fingerprint(decrypted)
+    offset = 0
     if body["token"]:
         match = TOKEN.match(body["token"])
         offset = int(match.group(1))
-        if not body["token"].startswith("tok_%d_" % offset):
+        # The cursor is a signed token bound to user, namespace and the
+        # current rule fingerprint. Recomputing the minted token rejects
+        # forgeries and cross-subject / cross-namespace / stale-rule reuse.
+        expected = _mint(body, offset, fingerprint)
+        if body["token"] != expected:
             return _skip("page", "token")
         if offset > len(items):
             return _skip("page", "range")
     page = items[offset : offset + body["limit"]]
-    if selector:
-        page = [item for item in page if item["name"] == selector]
     next_offset = offset + len(page)
     token = _mint(body, next_offset, fingerprint) if next_offset < len(items) else ""
     state = dict(decrypted)
@@ -466,9 +512,18 @@ def mask_result(paged, request):
         return paged
     body = _request(request)
     if body["verb"] == "get":
-        items = paged["items"]
+        items = [dict(item) for item in paged["items"]]
     else:
-        items = list(paged["items"])
+        # Collection responses carry exactly name, namespace and provider;
+        # no data field (value or otherwise) may ride along.
+        items = [
+            {
+                "name": item["name"],
+                "namespace": item["namespace"],
+                "provider": item["provider"],
+            }
+            for item in paged["items"]
+        ]
     state = dict(paged)
     state.update(
         {
@@ -488,14 +543,17 @@ def audit(masked, now):
         return masked
     stamp = _int(now, 0, 10 ** 9)
     body = masked["request"]
+    # The audit digest covers exactly cluster, user, namespace, action,
+    # resource name and the returned item count; a different namespace must
+    # produce a different digest.
     material = "|".join(
         [
             masked["cluster"],
             body["user"],
+            body["namespace"],
             body["verb"],
             body["name"],
             str(len(masked["items"])),
-            masked["nextToken"],
         ]
     )
     digest = hashlib.sha256(material.encode("ascii")).hexdigest()[:24]
